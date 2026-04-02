@@ -1,0 +1,549 @@
+// Pine Script v6 Lexer/Tokenizer
+import { LEXER_KEYWORDS } from "../constants/keywords";
+
+export enum TokenType {
+	// Literals
+	NUMBER = "NUMBER",
+	STRING = "STRING",
+	BOOL = "BOOL",
+	COLOR = "COLOR",
+
+	// Identifiers and Keywords
+	IDENTIFIER = "IDENTIFIER",
+	KEYWORD = "KEYWORD",
+
+	// Operators
+	ASSIGN = "ASSIGN", // =, :=
+	COMPOUND_ASSIGN = "COMPOUND_ASSIGN", // +=, -=, *=, /=, %=
+	PLUS = "PLUS", // +
+	MINUS = "MINUS", // -
+	MULTIPLY = "MULTIPLY", // *
+	DIVIDE = "DIVIDE", // /
+	MODULO = "MODULO", // %
+	COMPARE = "COMPARE", // ==, !=, <, >, <=, >=
+	LOGICAL = "LOGICAL", // and, or, not
+	TERNARY = "TERNARY", // ?
+
+	// Delimiters
+	LPAREN = "LPAREN", // (
+	RPAREN = "RPAREN", // )
+	LBRACKET = "LBRACKET", // [
+	RBRACKET = "RBRACKET", // ]
+	COMMA = "COMMA", // ,
+	DOT = "DOT", // .
+	COLON = "COLON", // :
+	ARROW = "ARROW", // =>
+
+	// Special
+	NEWLINE = "NEWLINE",
+	COMMENT = "COMMENT",
+	ANNOTATION = "ANNOTATION", // //@version=6
+	EOF = "EOF",
+	WHITESPACE = "WHITESPACE",
+	ERROR = "ERROR", // Invalid/unexpected character
+}
+
+export interface Token {
+	type: TokenType;
+	value: string;
+	line: number;
+	column: number;
+	length: number;
+	indent?: number; // Indentation level (number of spaces at line start)
+}
+
+export interface LexerError {
+	line: number;
+	column: number;
+	message: string;
+}
+
+// Keywords are defined in constants/keywords.ts (uses LEXER_KEYWORDS)
+
+export class Lexer {
+	private source: string;
+	private pos: number = 0;
+	private line: number = 1;
+	private column: number = 1;
+	private tokens: Token[] = [];
+	private currentIndent: number = 0; // Track current line's indentation
+	private atLineStart: boolean = true; // Track if we're at the start of a line
+	private lexerErrors: LexerError[] = [];
+	private detectedVersion: string | null = null;
+
+	constructor(source: string) {
+		this.source = source;
+	}
+
+	tokenize(): Token[] {
+		while (this.pos < this.source.length) {
+			this.scanToken();
+		}
+		this.addToken(TokenType.EOF, "", 0);
+		return this.tokens;
+	}
+
+	getErrors(): LexerError[] {
+		return this.lexerErrors;
+	}
+
+	private scanToken(): void {
+		const _start = this.pos;
+		const _startColumn = this.column;
+		const char = this.advance();
+
+		switch (char) {
+			case " ":
+			case "\t":
+				// Count indentation at line start
+				if (this.atLineStart) {
+					this.currentIndent += char === "\t" ? 4 : 1;
+				}
+				break;
+
+			case "\r":
+				// Skip carriage return
+				break;
+
+			case "\n":
+				this.addToken(TokenType.NEWLINE, "\n", 1);
+				this.line++;
+				this.column = 1;
+				this.atLineStart = true;
+				this.currentIndent = 0;
+				break;
+
+			case "(":
+				this.addToken(TokenType.LPAREN, "(", 1);
+				break;
+			case ")":
+				this.addToken(TokenType.RPAREN, ")", 1);
+				break;
+			case "[":
+				this.addToken(TokenType.LBRACKET, "[", 1);
+				break;
+			case "]":
+				this.addToken(TokenType.RBRACKET, "]", 1);
+				break;
+			case ",":
+				this.addToken(TokenType.COMMA, ",", 1);
+				break;
+			case ".":
+				// Check if this is a number starting with . (e.g., .1 = 0.1)
+				if (this.isDigit(this.peek())) {
+					this.scanNumberStartingWithDot();
+				} else {
+					this.addToken(TokenType.DOT, ".", 1);
+				}
+				break;
+			case "?":
+				this.addToken(TokenType.TERNARY, "?", 1);
+				break;
+
+			case "+":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPOUND_ASSIGN, "+=", 2);
+				} else {
+					this.addToken(TokenType.PLUS, "+", 1);
+				}
+				break;
+			case "-":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPOUND_ASSIGN, "-=", 2);
+				} else {
+					this.addToken(TokenType.MINUS, "-", 1);
+				}
+				break;
+			case "*":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPOUND_ASSIGN, "*=", 2);
+				} else {
+					this.addToken(TokenType.MULTIPLY, "*", 1);
+				}
+				break;
+			case "%":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPOUND_ASSIGN, "%=", 2);
+				} else {
+					this.addToken(TokenType.MODULO, "%", 1);
+				}
+				break;
+
+			case "/":
+				if (this.peek() === "/") {
+					this.scanComment();
+				} else if (this.peek() === "*") {
+					this.scanBlockComment();
+				} else if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPOUND_ASSIGN, "/=", 2);
+				} else {
+					this.addToken(TokenType.DIVIDE, "/", 1);
+				}
+				break;
+
+			case ":":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.ASSIGN, ":=", 2);
+				} else {
+					this.addToken(TokenType.COLON, ":", 1);
+				}
+				break;
+
+			case "=":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPARE, "==", 2);
+				} else if (this.peek() === ">") {
+					this.advance();
+					this.addToken(TokenType.ARROW, "=>", 2);
+				} else {
+					this.addToken(TokenType.ASSIGN, "=", 1);
+				}
+				break;
+
+			case "!":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPARE, "!=", 2);
+				} else {
+					// Pine Script uses 'not' for negation, not '!'
+					// Produce an error token so the parser can report a meaningful error
+					this.addToken(TokenType.ERROR, "!", 1);
+				}
+				break;
+
+			case "<":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPARE, "<=", 2);
+				} else {
+					this.addToken(TokenType.COMPARE, "<", 1);
+				}
+				break;
+
+			case ">":
+				if (this.peek() === "=") {
+					this.advance();
+					this.addToken(TokenType.COMPARE, ">=", 2);
+				} else {
+					this.addToken(TokenType.COMPARE, ">", 1);
+				}
+				break;
+
+			case "#":
+				// Check for hex color literal (#RRGGBB or #RRGGBBAA)
+				this.scanHexColor();
+				break;
+
+			case '"':
+			case "'":
+				this.scanString(char);
+				break;
+
+			default:
+				if (this.isDigit(char)) {
+					this.scanNumber();
+				} else if (this.isAlpha(char)) {
+					this.scanIdentifier();
+				}
+				break;
+		}
+	}
+
+	private scanComment(): void {
+		const start = this.pos - 1;
+		const _startColumn = this.column - 1;
+
+		// Advance past the second '/'
+		this.advance();
+
+		// Check for annotation (//@version=6)
+		if (this.peek() === "@") {
+			while (this.peek() !== "\n" && !this.isAtEnd()) {
+				this.advance();
+			}
+			const value = this.source.substring(start, this.pos);
+			this.addToken(TokenType.ANNOTATION, value, value.length);
+
+			// Extract version information
+			this.extractVersionFromAnnotation(value);
+			return;
+		}
+
+		// Regular comment
+		while (this.peek() !== "\n" && !this.isAtEnd()) {
+			this.advance();
+		}
+		const value = this.source.substring(start, this.pos);
+		this.addToken(TokenType.COMMENT, value, value.length);
+	}
+
+	private extractVersionFromAnnotation(annotation: string): void {
+		// Parse //@version=X where X is 2, 4, 5, or 6
+		const match = annotation.match(/\/\/@version=(\d+)/);
+		if (match) {
+			this.detectedVersion = match[1];
+		}
+	}
+
+	getDetectedVersion(): string | null {
+		return this.detectedVersion;
+	}
+
+	private scanBlockComment(): void {
+		const start = this.pos - 1;
+		this.advance(); // consume *
+
+		while (!this.isAtEnd()) {
+			if (this.peek() === "*" && this.peekNext() === "/") {
+				this.advance(); // *
+				this.advance(); // /
+				break;
+			}
+			if (this.peek() === "\n") {
+				this.line++;
+				this.column = 0;
+			}
+			this.advance();
+		}
+
+		const value = this.source.substring(start, this.pos);
+		this.addToken(TokenType.COMMENT, value, value.length);
+	}
+
+	private scanString(quote: string): void {
+		const start = this.pos - 1;
+		const startLine = this.line;
+		const startColumn = this.column - 1;
+
+		while (this.peek() !== quote && !this.isAtEnd()) {
+			if (this.peek() === "\\") {
+				this.advance(); // Skip escape char
+				// Valid escape sequences: \n, \t, \\, \", \', etc.
+				// Just skip the next character whatever it is
+				if (!this.isAtEnd()) {
+					this.advance(); // Skip escaped char
+				}
+			} else if (this.peek() === "\n") {
+				// Multiline strings are valid in Pine Script v6 (though deprecated)
+				// Each wrapped line adds exactly one space regardless of indentation
+				// We preserve the raw source; normalization happens at a higher level if needed
+				this.line++;
+				this.column = 0;
+				this.advance(); // consume the newline
+			} else {
+				this.advance();
+			}
+		}
+
+		if (this.isAtEnd()) {
+			// Unterminated string - reached end of file without closing quote
+			this.lexerErrors.push({
+				line: startLine,
+				column: startColumn + (this.pos - start),
+				message: `mismatched character '<EOF>' expecting '${quote}'`,
+			});
+			const value = this.source.substring(start, this.pos);
+			this.addToken(TokenType.STRING, value, value.length);
+			return;
+		}
+
+		this.advance(); // Closing quote
+		const value = this.source.substring(start, this.pos);
+		this.addToken(TokenType.STRING, value, value.length);
+	}
+
+	private scanNumber(): void {
+		const start = this.pos - 1;
+
+		while (this.isDigit(this.peek())) {
+			this.advance();
+		}
+
+		// Decimal part - handle both "1.5" and "1." (trailing dot)
+		if (this.peek() === ".") {
+			const nextChar = this.peekNext();
+			// Check if this is a decimal point (followed by digit) or trailing dot (followed by non-identifier)
+			if (this.isDigit(nextChar) || !this.isAlpha(nextChar)) {
+				this.advance(); // consume .
+				while (this.isDigit(this.peek())) {
+					this.advance();
+				}
+			}
+		}
+
+		// Scientific notation
+		if (this.peek() === "e" || this.peek() === "E") {
+			this.advance();
+			if (this.peek() === "+" || this.peek() === "-") {
+				this.advance();
+			}
+			while (this.isDigit(this.peek())) {
+				this.advance();
+			}
+		}
+
+		const value = this.source.substring(start, this.pos);
+		this.addToken(TokenType.NUMBER, value, value.length);
+	}
+
+	/**
+	 * Scan a number that starts with a decimal point (e.g., .1, .5, .123)
+	 * The '.' has already been consumed when this is called.
+	 */
+	private scanNumberStartingWithDot(): void {
+		const start = this.pos - 1; // Include the '.' we already consumed
+
+		// Consume digits after the decimal point
+		while (this.isDigit(this.peek())) {
+			this.advance();
+		}
+
+		// Scientific notation (e.g., .1e5)
+		if (this.peek() === "e" || this.peek() === "E") {
+			this.advance();
+			if (this.peek() === "+" || this.peek() === "-") {
+				this.advance();
+			}
+			while (this.isDigit(this.peek())) {
+				this.advance();
+			}
+		}
+
+		const value = this.source.substring(start, this.pos);
+		this.addToken(TokenType.NUMBER, value, value.length);
+	}
+
+	private scanHexColor(): void {
+		const start = this.pos - 1; // Include the '#'
+
+		// Count hex digits after #
+		let hexCount = 0;
+		while (this.isHexDigit(this.peek()) && hexCount < 8) {
+			this.advance();
+			hexCount++;
+		}
+
+		// Valid hex colors are #RRGGBB (6 digits) or #RRGGBBAA (8 digits)
+		if (hexCount === 6 || hexCount === 8) {
+			const value = this.source.substring(start, this.pos);
+			this.addToken(TokenType.COLOR, value, value.length);
+		} else {
+			// Invalid hex color - treat as error or identifier
+			// For now, just consume it as an identifier-like token
+			while (this.isAlphaNumeric(this.peek())) {
+				this.advance();
+			}
+			const value = this.source.substring(start, this.pos);
+			this.addToken(TokenType.IDENTIFIER, value, value.length);
+		}
+	}
+
+	private scanIdentifier(): void {
+		const start = this.pos - 1;
+
+		while (this.isAlphaNumeric(this.peek()) || this.peek() === "_") {
+			this.advance();
+		}
+
+		const value = this.source.substring(start, this.pos);
+
+		// Check for boolean literals first (before keywords)
+		if (value === "true" || value === "false") {
+			this.addToken(TokenType.BOOL, value, value.length);
+		} else if (LEXER_KEYWORDS.has(value)) {
+			this.addToken(TokenType.KEYWORD, value, value.length);
+		} else {
+			this.addToken(TokenType.IDENTIFIER, value, value.length);
+		}
+	}
+
+	private advance(): string {
+		const char = this.source.charAt(this.pos);
+		this.pos++;
+		this.column++;
+		return char;
+	}
+
+	private peek(): string {
+		if (this.isAtEnd()) return "\0";
+		return this.source.charAt(this.pos);
+	}
+
+	private peekNext(): string {
+		if (this.pos + 1 >= this.source.length) return "\0";
+		return this.source.charAt(this.pos + 1);
+	}
+
+	private isAtEnd(): boolean {
+		return this.pos >= this.source.length;
+	}
+
+	private isDigit(char: string): boolean {
+		return char >= "0" && char <= "9";
+	}
+
+	private isHexDigit(char: string): boolean {
+		return (
+			(char >= "0" && char <= "9") ||
+			(char >= "a" && char <= "f") ||
+			(char >= "A" && char <= "F")
+		);
+	}
+
+	private isAlpha(char: string): boolean {
+		return (
+			(char >= "a" && char <= "z") ||
+			(char >= "A" && char <= "Z") ||
+			char === "_"
+		);
+	}
+
+	private isAlphaNumeric(char: string): boolean {
+		return this.isAlpha(char) || this.isDigit(char);
+	}
+
+	private addToken(type: TokenType, value: string, length: number): void {
+		// Only set indent on the first real token of each line
+		let indentValue = this.atLineStart ? this.currentIndent : undefined;
+
+		// Special case: 'if' after 'else' should have the same indentation as 'else'
+		// This handles 'else if' statements where both tokens should have the same indent
+		if (type === TokenType.KEYWORD && value === "if" && !this.atLineStart) {
+			// Check if the previous token was 'else' on the same line
+			const prevToken = this.tokens[this.tokens.length - 1];
+			if (
+				prevToken &&
+				prevToken.type === TokenType.KEYWORD &&
+				prevToken.value === "else" &&
+				prevToken.line === this.line
+			) {
+				indentValue = prevToken.indent;
+			}
+		}
+
+		// Mark that we're no longer at the start of the line (except for NEWLINE tokens)
+		if (
+			type !== TokenType.NEWLINE &&
+			type !== TokenType.WHITESPACE &&
+			this.atLineStart
+		) {
+			this.atLineStart = false;
+		}
+
+		this.tokens.push({
+			type,
+			value,
+			line: this.line,
+			column: this.column - length,
+			length,
+			indent: indentValue,
+		});
+	}
+}
